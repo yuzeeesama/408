@@ -1,13 +1,16 @@
 'use strict';
 /* 408 刷题网站：选择题答题 + 综合应用题辅导 + 错题本（localStorage） */
 const SUBJECTS = ['数据结构', '操作系统', '计组', '计网'];
+const SE_SUBJECT = '软件工程';               // 独立题集，不计入 408 的统计
+const ALL_SUBJECTS = SUBJECTS.concat([SE_SUBJECT]);
 const LS_P = 'q408.progress.v1';
 const LS_M = 'q408.mistakes.v1';
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_SEC_LEN = 32;
 const cache = {};
 let summaryCache = null;
-const S = { xzt: {}, dt: {}, ctNotice: null }; // 当前视图状态
+let seSummaryCache = null;
+const S = { xzt: {}, dt: {}, ctNotice: null, se: {} }; // 当前视图状态
 
 const $ = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
@@ -62,7 +65,7 @@ function normalizeMistake(raw) {
   const sec = raw.sec == null ? '' : String(raw.sec).trim();
   const num = Number(raw.num);
   const ts = Number(raw.ts);
-  if (!SUBJECTS.includes(subject) || !sec || sec.length > MAX_SEC_LEN) return null;
+  if (!ALL_SUBJECTS.includes(subject) || !sec || sec.length > MAX_SEC_LEN) return null;
   if (!Number.isSafeInteger(num) || num <= 0) return null;
   return {
     subject, sec, num,
@@ -129,7 +132,7 @@ function fmtDate(ts) {
 }
 
 /* ---------- 导航 ---------- */
-const routes = { '': home, xzt: viewXzt, dt: viewDt, ct: viewCt, stats: viewStats };
+const routes = { '': home, xzt: viewXzt, dt: viewDt, ct: viewCt, stats: viewStats, se: viewSe };
 function route() {
   const h = location.hash.replace(/^#\/?/, '');
   const v = routes[h] ? h : '';
@@ -143,9 +146,9 @@ function home() {
   const app = $('#app');
   const intro = '<h2 class="page-title">开始刷题</h2><div class="sub">选择科目进入练习；答案需作答或点击后才显示，错题自动进入错题本。</div>';
   app.innerHTML = intro + '<div class="empty">正在加载科目数据…</div>';
-  loadOverview().then(rows => {
+  Promise.all([loadOverview(), loadSeSummary().catch(() => null)]).then(([rows, se]) => {
     const p = getProgress();
-    app.innerHTML = intro + '<div class="grid">' +
+    let html = intro + '<div class="grid">' +
       rows.map(r => {
         const done = Object.values(p[r.key] || {}).reduce((a, sec) => a + Object.keys(sec).length, 0);
         const ok = Object.values(p[r.key] || {}).reduce((a, sec) => a + Object.values(sec).filter(q => q.ok).length, 0);
@@ -154,8 +157,23 @@ function home() {
           '<h3>' + esc(r.name) + '</h3><div class="stat">共 ' + r.total + ' 题 · 已做 ' + done + ' · 正确率 ' + pct + '%</div>' +
           '<div class="bar"><i style="width:' + pct + '%"></i></div></div>';
       }).join('') + '</div>';
+    if (se) {
+      const done = Object.values(p[SE_SUBJECT] || {}).reduce((a, sec) => a + Object.keys(sec).length, 0);
+      const ok = Object.values(p[SE_SUBJECT] || {}).reduce((a, sec) => a + Object.values(sec).filter(q => q.ok).length, 0);
+      const pct = done ? Math.round(ok / done * 100) : 0;
+      html += '<h2 class="page-title book-title">其他题集</h2>' +
+        '<div class="sub">独立题库，不计入上方 408 科目的统计。</div>' +
+        '<div class="grid"><div class="card" data-book="se">' +
+        '<h3>' + esc(se.name) + '</h3>' +
+        '<div class="stat">共 ' + (se.obj + se.subj) + ' 题 · 已做 ' + done + ' · 正确率 ' + pct + '%</div>' +
+        '<div class="bar"><i style="width:' + pct + '%"></i></div></div></div>';
+    }
+    app.innerHTML = html;
     $$('#app .card').forEach(card => {
-      card.onclick = () => { S.xzt.subject = card.dataset.subject; location.hash = '#/xzt'; };
+      card.onclick = () => {
+        if (card.dataset.book) { S.se.mode = 'obj'; S.se.sec = null; location.hash = '#/se'; return; }
+        S.xzt.subject = card.dataset.subject; location.hash = '#/xzt';
+      };
     });
   }).catch(e => {
     app.innerHTML = intro + '<div class="empty">数据加载失败：' + esc(e.message) + ' <button class="btn" id="home-retry">重试</button></div>';
@@ -189,20 +207,22 @@ function viewXzt() {
   app.innerHTML = '<h2 class="page-title">选择题练习</h2><div class="sub">点击题目作答；答案在提交或点击“看答案”后显示。</div>';
   pickBar(subject, S.xzt.sec).then(sec => renderXztList(subject, sec));
 }
-function renderXztList(subject, sec) {
+function renderXztList(subject, sec, bodySel) {
+  bodySel = bodySel || '#p-body';
   load(subject).then(d => {
     const v = d.sections[sec]; if (!v) return;
     const p = getProgress();
     const prog = p[subject] && p[subject][sec] || {};
-    $('#p-body').innerHTML = '<div class="list">' + v.qs.map(q => {
+    $(bodySel).innerHTML = '<div class="list">' + v.qs.map(q => {
       const st = prog[q[0]];
       const tag = st ? (st.ok ? '<span class="tag ok">✓</span>' : '<span class="tag bad">✗</span>') : '';
       return '<div class="row" data-i="' + q[0] + '"><span class="no">' + q[0] + '</span><span class="stem clamp">' + esc(q[2]) + '</span>' + tag + '</div>';
     }).join('') + '</div>';
-    $$('#p-body .row').forEach(r => r.onclick = () => renderXztQuestion(subject, sec, Number(r.dataset.i), false));
+    $$(bodySel + ' .row').forEach(r => r.onclick = () => renderXztQuestion(subject, sec, Number(r.dataset.i), false, bodySel));
   });
 }
-function renderXztQuestion(subject, sec, num, next) {
+function renderXztQuestion(subject, sec, num, next, bodySel) {
+  bodySel = bodySel || '#p-body';
   load(subject).then(d => {
     const v = d.sections[sec];
     const qs = v.qs;
@@ -210,7 +230,7 @@ function renderXztQuestion(subject, sec, num, next) {
     const q = qs[idx];
     const isOpts = /^[A-D]{1,4}$/.test(q[1]);
     const multi = isOpts && q[1].length > 1;
-    const body = $('#p-body');
+    const body = $(bodySel);
     body.innerHTML = '<div class="panel">' +
       '<div class="small">' + esc(d.name) + ' · ' + sec + ' ' + esc(v.title) + ' · 第 ' + q[0] + ' 题' + (multi ? '（多选）' : '') + '</div>' +
       '<h3 class="stem-text">' + esc(q[2]) + '</h3>' +
@@ -264,9 +284,9 @@ function renderXztQuestion(subject, sec, num, next) {
       reveal(mine, ok, q[1]);
     };
     $('#p-peek').onclick = () => reveal('（未作答）', false, q[1]);
-    $('#p-prev').onclick = () => renderXztQuestion(subject, sec, qs[idx - 1][0]);
-    $('#p-next').onclick = () => renderXztQuestion(subject, sec, qs[idx + 1][0]);
-    $('#p-body').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('#p-prev').onclick = () => renderXztQuestion(subject, sec, qs[idx - 1][0], false, bodySel);
+    $('#p-next').onclick = () => renderXztQuestion(subject, sec, qs[idx + 1][0], false, bodySel);
+    body.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 }
 
@@ -291,20 +311,25 @@ function viewDt() {
     S.dt.sec = cur; secEl.value = cur; renderDtList(d);
   });
 }
-function renderDtList(d) {
-  const v = d.sections[S.dt.sec];
-  $('#d-body').innerHTML = '<div class="list">' + v.bigq.map(b =>
+function renderDtList(d, sec, bodySel, label) {
+  sec = sec || S.dt.sec;
+  bodySel = bodySel || '#d-body';
+  const v = d.sections[sec];
+  $(bodySel).innerHTML = '<div class="list">' + v.bigq.map(b =>
     '<div class="row" data-i="' + b[0] + '"><span class="no">' + b[0] + '</span><span class="stem clamp">' + esc(b[1]) + '</span></div>'
   ).join('') + '</div>';
-  $$('#d-body .row').forEach(r => r.onclick = () => renderDtDetail(d, Number(r.dataset.i)));
+  $$(bodySel + ' .row').forEach(r => r.onclick = () => renderDtDetail(d, Number(r.dataset.i), sec, bodySel, label));
 }
-function renderDtDetail(d, num) {
-  const v = d.sections[S.dt.sec];
+function renderDtDetail(d, num, sec, bodySel, label) {
+  sec = sec || S.dt.sec;
+  bodySel = bodySel || '#d-body';
+  const pre = label || '综合应用题第 ';
+  const v = d.sections[sec];
   const b = v.bigq.find(x => x[0] === num);
-  const body = $('#d-body');
+  const body = $(bodySel);
   const hints = (b[3] || []).map(h => (h[0] ? h[0] + '　' : '') + esc(h[1])).join('；') || '先列出已知条件，按章节思路逐步推演。';
   body.innerHTML = '<div class="panel">' +
-    '<div class="small">' + esc(d.name) + ' · ' + S.dt.sec + ' ' + esc(v.title) + ' · 综合应用题第 ' + b[0] + ' 题</div>' +
+    '<div class="small">' + esc(d.name) + ' · ' + esc(sec) + ' ' + esc(v.title) + ' · ' + pre + b[0] + ' 题</div>' +
     '<h3 class="stem-text">' + esc(b[1]) + '</h3>' +
     imgHtml(b[4]) +
     '<div class="act-row">' +
@@ -325,6 +350,55 @@ function renderDtDetail(d, num) {
       imgHtml(b[5]);
   };
   body.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+/* ---------- 软件工程题集 ---------- */
+function loadSeSummary() {
+  if (seSummaryCache) return Promise.resolve(seSummaryCache);
+  return fetch('data/se-summary.json')
+    .then(r => { if (!r.ok) throw new Error('加载失败 ' + r.status); return r.json(); })
+    .then(d => {
+      const v = d && d[SE_SUBJECT];
+      if (!v || typeof v.name !== 'string' || !v.name || !Number.isFinite(v.obj) || !Number.isFinite(v.subj)) {
+        throw new Error('题集统计数据格式错误');
+      }
+      seSummaryCache = v;
+      return v;
+    });
+}
+function viewSe() {
+  updateBadge();
+  const app = $('#app');
+  const mode = S.se.mode === 'subj' ? 'subj' : 'obj';
+  app.innerHTML = '<h2 class="page-title">软件工程 · 期末复习</h2>' +
+    '<div class="sub">客观题自动判分（答错同样进入错题本），主观题先动笔再对照参考答案自评。题目与答案来自复习资料原文。</div>' +
+    '<div class="pick">' +
+    '<label>题型 <select id="s-mode"><option value="obj"' + (mode === 'obj' ? ' selected' : '') + '>客观题（选择 / 判断 / 填空）</option>' +
+    '<option value="subj"' + (mode === 'subj' ? ' selected' : '') + '>主观题（简答 / 名词 / 设计 / 综合）</option></select></label>' +
+    '<label>章节 <select id="s-sec"></select></label></div>' +
+    '<div id="s-body"><div class="empty">正在加载题目…</div></div>';
+  $('#s-mode').onchange = () => { S.se.mode = $('#s-mode').value; S.se.sec = null; viewSe(); };
+  load(SE_SUBJECT).then(d => {
+    const want = mode === 'obj' ? 'qs' : 'bigq';
+    const keys = Array.isArray(d.order) && d.order.length ? d.order.filter(k => d.sections[k]) : Object.keys(d.sections);
+    const secs = keys
+      .filter(k => (d.sections[k][want] || []).length);
+    if (!secs.length) { $('#s-body').innerHTML = '<div class="empty">该类暂无题目</div>'; return; }
+    const secEl = $('#s-sec');
+    secEl.innerHTML = secs.map(k => '<option value="' + esc(k) + '">' + esc(k) + ' ' + esc(d.sections[k].title) + '</option>').join('');
+    const cur = S.se.sec && secs.includes(S.se.sec) ? S.se.sec : secs[0];
+    S.se.sec = cur; secEl.value = cur;
+    const paint = () => {
+      if (mode === 'obj') renderXztList(SE_SUBJECT, S.se.sec, '#s-body');
+      else renderDtList(d, S.se.sec, '#s-body', '第');
+    };
+    secEl.onchange = () => { S.se.sec = secEl.value; paint(); };
+    paint();
+  }).catch(e => {
+    $('#s-body').innerHTML = '<div class="empty">题目加载失败：' + esc(e.message) + ' <button class="btn" id="se-retry">重试</button></div>';
+    const b = $('#se-retry');
+    if (b) b.onclick = viewSe;
+  });
 }
 
 /* ---------- 错题本 ---------- */

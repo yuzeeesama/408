@@ -24,6 +24,7 @@ nav a.on{background:var(--acc-soft);color:var(--acc);font-weight:700}
 .container{max-width:960px;margin:0 auto;padding:18px 16px 40px}
 .foot{max-width:960px;margin:0 auto;padding:10px 16px 26px;color:var(--sub);font-size:12px;text-align:center}
 h2.page-title{margin:6px 0 14px;font-size:22px}
+h2.page-title.book-title{margin-top:30px}
 .sub{color:var(--sub);font-size:13px;margin:-6px 0 14px}
 
 /* 首页卡片 */
